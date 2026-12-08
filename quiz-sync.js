@@ -15,6 +15,10 @@
       key: 'ph1003:chapter5:review:100:v1',
       empty: () => ({ edition: 'gp1-5', answers: {} })
     },
+    chapter6: {
+      key: 'ph1003:chapter6:review:200:v1',
+      empty: () => ({ edition: 'gp1-6', answers: {} })
+    },
     chapter7: {
       key: 'fieldnotes.ph1003.ch07.v2',
       empty: () => ({ last: 1, attempts: {} })
@@ -144,7 +148,7 @@
   }
 
   function hasProgress(chapter, data) {
-    const items = chapter === 'chapter4' || chapter === 'chapter5' ? data.answers : data.attempts;
+    const items = chapter === 'chapter4' || chapter === 'chapter5' || chapter === 'chapter6' ? data.answers : data.attempts;
     return !!items && typeof items === 'object' && Object.keys(items).length > 0;
   }
 
@@ -153,7 +157,7 @@
     for (const id of new Set([...Object.keys(left || {}), ...Object.keys(right || {})])) {
       const a = left?.[id];
       const b = right?.[id];
-      if (chapter === 'chapter4' || chapter === 'chapter5') {
+      if (chapter === 'chapter4' || chapter === 'chapter5' || chapter === 'chapter6') {
         const record = { m: (Number.isInteger(a?.m) ? a.m : 0) | (Number.isInteger(b?.m) ? b.m : 0) };
         const solved = a?.k ? a : b?.k ? b : null;
         if (solved) {
@@ -176,7 +180,7 @@
 
   function mergeData(chapter, local, remote) {
     const merged = chapters[chapter].empty();
-    if (chapter === 'chapter4' || chapter === 'chapter5') {
+    if (chapter === 'chapter4' || chapter === 'chapter5' || chapter === 'chapter6') {
       merged.answers = mergeQuestionRecords(chapter, local.answers, remote.answers);
       return merged;
     }
