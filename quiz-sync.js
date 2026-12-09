@@ -201,6 +201,10 @@
     return stable(left) === stable(right);
   }
 
+  function databaseChapter(chapter) {
+    return chapter.replace(/^chapter/, '');
+  }
+
   function readLocal(chapter) {
     try {
       return localStorage.getItem(chapters[chapter].key);
@@ -224,28 +228,40 @@
   }
 
   async function getChapterRow(chapter) {
-    const { data, error } = await client
-      .from('quiz_progress')
-      .select('chapter, data, updated_at')
-      .eq('user_id', user.id)
-      .eq('chapter', chapter)
-      .maybeSingle();
-    if (error) throw error;
-    return data;
+    for (const databaseName of [databaseChapter(chapter), chapter]) {
+      const { data, error } = await client
+        .from('quiz_progress')
+        .select('chapter, data, updated_at')
+        .eq('user_id', user.id)
+        .eq('chapter', databaseName)
+        .maybeSingle();
+      if (error) throw error;
+      if (data) return data;
+    }
+    return null;
   }
 
   async function putChapterRow(chapter, data) {
-    const { data: row, error } = await client
-      .from('quiz_progress')
-      .upsert({
-        user_id: user.id,
-        chapter,
-        data,
-        updated_at: new Date().toISOString()
-      }, { onConflict: 'user_id,chapter' })
-      .select('updated_at')
-      .single();
-    if (error) throw error;
+    let row = null;
+    let lastError = null;
+    for (const databaseName of [databaseChapter(chapter), chapter]) {
+      const result = await client
+        .from('quiz_progress')
+        .upsert({
+          user_id: user.id,
+          chapter: databaseName,
+          data,
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id,chapter' })
+        .select('updated_at')
+        .single();
+      if (!result.error) {
+        row = result.data;
+        break;
+      }
+      lastError = result.error;
+    }
+    if (!row) throw lastError;
     meta[chapter] = { ...(meta[chapter] || {}), syncedAt: row.updated_at };
     saveMeta();
   }
