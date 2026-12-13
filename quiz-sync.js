@@ -6,6 +6,8 @@
   const META_PREFIX = 'ph1003:quiz-sync:v1:';
   const PENDING_RESET_PREFIX = 'ph1003:quiz-sync:pending-reset:v1:';
   const LAST_USER_KEY = 'ph1003:quiz-sync:last-user:v1';
+  const CLIENT_SESSION_KEY = 'ph1003:quiz-sync:client-session:v1';
+  const INTERACTION_WINDOW = 2500;
   const chapters = {
     chapter4: {
       key: 'ph1003:chapter4:review:122:v1',
@@ -33,9 +35,36 @@
   let user = null;
   let meta = {};
   let syncing = false;
+  let lastUserInteractionAt = 0;
+  let reconcileTimer = 0;
+  let clientSessionId;
   const localSnapshots = {};
   const uploadTimers = {};
+  const uploadChains = {};
   const pendingResets = new Set();
+
+  function makeClientSessionId() {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  try {
+    clientSessionId = sessionStorage.getItem(CLIENT_SESSION_KEY);
+    if (!clientSessionId) {
+      clientSessionId = makeClientSessionId();
+      sessionStorage.setItem(CLIENT_SESSION_KEY, clientSessionId);
+    }
+  } catch {
+    clientSessionId = makeClientSessionId();
+  }
+
+  for (const eventName of ['pointerdown', 'keydown', 'input', 'wheel', 'touchstart']) {
+    document.addEventListener(eventName, () => {
+      lastUserInteractionAt = Date.now();
+    }, { capture: true, passive: true });
+  }
 
   const panel = document.createElement('section');
   panel.className = 'quiz-sync';
@@ -152,41 +181,116 @@
     return !!items && typeof items === 'object' && Object.keys(items).length > 0;
   }
 
-  function mergeQuestionRecords(chapter, left, right) {
+  function recordTime(record) {
+    const time = Date.parse(record?._sync?.updatedAt || '');
+    return Number.isFinite(time) ? time : 0;
+  }
+
+  function mergeQuestionRecords(left, right) {
     const merged = {};
     for (const id of new Set([...Object.keys(left || {}), ...Object.keys(right || {})])) {
       const a = left?.[id];
       const b = right?.[id];
-      if (chapter === 'chapter4' || chapter === 'chapter5' || chapter === 'chapter6') {
-        const record = { m: (Number.isInteger(a?.m) ? a.m : 0) | (Number.isInteger(b?.m) ? b.m : 0) };
-        const solved = a?.k ? a : b?.k ? b : null;
-        if (solved) {
-          record.k = solved.k;
-          if (solved.k === '#') {
-            record.v = solved.v;
-            record.u = solved.u;
-          }
-        }
-        record.e = !!(a?.e || b?.e) && !record.k;
-        if (record.m || record.k || record.e) merged[id] = record;
-      } else {
-        const rightAnswer = a?.right || b?.right || null;
-        const wrong = [...new Set([...(Array.isArray(a?.wrong) ? a.wrong : []), ...(Array.isArray(b?.wrong) ? b.wrong : [])])];
-        if (rightAnswer || wrong.length) merged[id] = { right: rightAnswer, wrong };
+      if (b?._sync?.clientSessionId === clientSessionId) {
+        if (a) merged[id] = a;
+        continue;
       }
+      if (!a) {
+        if (b) merged[id] = b;
+        continue;
+      }
+      if (!b) {
+        merged[id] = a;
+        continue;
+      }
+      const aTime = recordTime(a);
+      const bTime = recordTime(b);
+      const useRemote = bTime > aTime ||
+        (bTime === aTime && String(b._sync?.clientSessionId || '') > String(a._sync?.clientSessionId || ''));
+      merged[id] = useRemote ? b : a;
     }
     return merged;
   }
 
+  function recordsAfterReset(records, resetAt) {
+    if (!resetAt) return records || {};
+    return Object.fromEntries(
+      Object.entries(records || {}).filter(([, record]) => recordTime(record) > resetAt)
+    );
+  }
+
   function mergeData(chapter, local, remote) {
     const merged = chapters[chapter].empty();
+    const resetAt = Math.max(Date.parse(local._resetAt || '') || 0, Date.parse(remote._resetAt || '') || 0);
+    if (resetAt) {
+      merged._reset = true;
+      merged._resetAt = new Date(resetAt).toISOString();
+    }
     if (chapter === 'chapter4' || chapter === 'chapter5' || chapter === 'chapter6') {
-      merged.answers = mergeQuestionRecords(chapter, local.answers, remote.answers);
+      merged.answers = mergeQuestionRecords(
+        recordsAfterReset(local.answers, resetAt),
+        recordsAfterReset(remote.answers, resetAt)
+      );
       return merged;
     }
-    merged.last = Number.isInteger(remote.last) ? remote.last : Number.isInteger(local.last) ? local.last : 1;
-    merged.attempts = mergeQuestionRecords(chapter, local.attempts, remote.attempts);
+    merged.last = Number.isInteger(local.last) ? local.last : 1;
+    merged.attempts = mergeQuestionRecords(
+      recordsAfterReset(local.attempts, resetAt),
+      recordsAfterReset(remote.attempts, resetAt)
+    );
     return merged;
+  }
+
+  function addRecordVersions(chapter, data, previous, fallbackTime = Date.now()) {
+    const field = chapter === 'chapter4' || chapter === 'chapter5' || chapter === 'chapter6' ? 'answers' : 'attempts';
+    const records = data[field] && typeof data[field] === 'object' && !Array.isArray(data[field])
+      ? data[field]
+      : {};
+    const oldRecords = previous?.[field] || {};
+    for (const [id, record] of Object.entries(records)) {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        delete records[id];
+        continue;
+      }
+      const previousRecord = oldRecords[id];
+      const currentValue = { ...record };
+      delete currentValue._sync;
+      const previousValue = previousRecord ? { ...previousRecord } : null;
+      if (previousValue) delete previousValue._sync;
+      const unchanged = previousRecord && stable(currentValue) === stable(previousValue);
+      const existingVersion = record?._sync;
+      const previousTime = recordTime(previousRecord);
+      const preserveVersion = existingVersion?.updatedAt && (!previousRecord || unchanged);
+      let timestamp;
+      let sessionId;
+      if (preserveVersion) {
+        timestamp = existingVersion.updatedAt;
+        sessionId = existingVersion.clientSessionId;
+      } else if (unchanged && previousTime) {
+        timestamp = previousRecord._sync.updatedAt;
+        sessionId = previousRecord._sync.clientSessionId;
+      } else {
+        timestamp = new Date(previousRecord
+          ? Math.max(Date.now(), previousTime + 1, fallbackTime)
+          : fallbackTime).toISOString();
+        sessionId = clientSessionId;
+      }
+      records[id] = {
+        ...currentValue,
+        _sync: {
+          updatedAt: timestamp,
+          clientSessionId: sessionId
+        }
+      };
+    }
+    data[field] = records;
+    return data;
+  }
+
+  function cloudData(chapter, data) {
+    const result = { ...data, clientSessionId, updatedAt: new Date().toISOString() };
+    if (chapter === 'chapter7' || chapter === 'chapter8') delete result.last;
+    return result;
   }
 
   function stable(value) {
@@ -240,7 +344,7 @@
       .upsert({
         user_id: user.id,
         chapter,
-        data,
+        data: cloudData(chapter, data),
         updated_at: new Date().toISOString()
       }, { onConflict: 'user_id,chapter' })
       .select('updated_at')
@@ -252,6 +356,12 @@
 
   async function reconcile() {
     if (!user || syncing) return;
+    const quietFor = Date.now() - lastUserInteractionAt;
+    if (quietFor < INTERACTION_WINDOW) {
+      clearTimeout(reconcileTimer);
+      reconcileTimer = window.setTimeout(reconcile, INTERACTION_WINDOW - quietFor);
+      return;
+    }
     syncing = true;
     setStatus('Đang đồng bộ tiến độ...');
     try {
@@ -259,41 +369,51 @@
       for (const chapter of Object.keys(chapters)) {
         const localRaw = readLocal(chapter);
         const local = parseData(chapter, localRaw);
-          if (pendingResets.has(chapter)) {
-            if (uploadTimers[chapter]) {
-              clearTimeout(uploadTimers[chapter]);
-              delete uploadTimers[chapter];
-            }
-            const resetData = hasProgress(chapter, local)
-              ? local
-              : { ...chapters[chapter].empty(), _reset: true };
-            await putChapterRow(chapter, resetData);
-            pendingResets.delete(chapter);
-            savePendingResets();
-            continue;
+        if (pendingResets.has(chapter)) {
+          if (uploadTimers[chapter]) {
+            clearTimeout(uploadTimers[chapter]);
+            delete uploadTimers[chapter];
           }
+          const resetData = {
+            ...(hasProgress(chapter, local) ? local : chapters[chapter].empty()),
+            _reset: true,
+            _resetAt: local._resetAt || new Date().toISOString()
+          };
+          if (!sameData(local, resetData)) writeLocal(chapter, resetData);
+          await putChapterRow(chapter, resetData);
+          pendingResets.delete(chapter);
+          savePendingResets();
+          continue;
+        }
         const row = await getChapterRow(chapter);
+        const quietFor = Date.now() - lastUserInteractionAt;
+        if (quietFor < INTERACTION_WINDOW) {
+          clearTimeout(reconcileTimer);
+          reconcileTimer = window.setTimeout(reconcile, INTERACTION_WINDOW - quietFor);
+          continue;
+        }
         if (!row) {
+          addRecordVersions(chapter, local, null, Number(meta[chapter]?.changedAt || Date.now()));
+          if (!sameData(parseData(chapter, localRaw), local)) writeLocal(chapter, local);
           if (hasProgress(chapter, local)) await putChapterRow(chapter, local);
           continue;
         }
 
         const remote = parseData(chapter, row.data);
-        const resetTime = remote._reset ? Date.parse(row.updated_at) : 0;
-        const changedAt = Number(meta[chapter]?.changedAt || 0);
-        let merged;
-
-        if (remote._reset && changedAt <= resetTime) {
-          merged = chapters[chapter].empty();
-        } else {
-          merged = mergeData(chapter, local, remote);
-        }
+        if (remote._reset && !remote._resetAt) remote._resetAt = row.updated_at;
+        const hasResetAt = Math.max(Date.parse(local._resetAt || '') || 0, Date.parse(remote._resetAt || '') || 0);
+        const remoteFallback = hasResetAt ? 0 : Date.parse(row.updated_at) || 0;
+        addRecordVersions(chapter, remote, null, remoteFallback);
+        const localFallback = hasResetAt
+          ? 0
+          : Number(meta[chapter]?.changedAt || Date.now());
+        addRecordVersions(chapter, local, null, localFallback);
+        if (!sameData(parseData(chapter, localRaw), local)) writeLocal(chapter, local);
+        const merged = mergeData(chapter, local, remote);
 
         if (!sameData(local, merged)) writeLocal(chapter, merged);
 
-        if (!remote._reset || changedAt > resetTime) {
-          if (!sameData(remote, merged)) await putChapterRow(chapter, merged);
-        }
+        if (!sameData(remote, merged)) await putChapterRow(chapter, merged);
         meta[chapter] = { ...(meta[chapter] || {}), syncedAt: row.updated_at };
         saveMeta();
       }
@@ -307,23 +427,28 @@
 
   async function uploadChapter(chapter, raw, reset) {
     if (!user || !client) return;
+    if (syncing) {
+      window.setTimeout(() => uploadChapter(chapter, readLocal(chapter), reset), 500);
+      return;
+    }
+    syncing = true;
     try {
       const local = parseData(chapter, raw);
       const row = await getChapterRow(chapter);
       const remote = row ? parseData(chapter, row.data) : chapters[chapter].empty();
-      const changedAt = Number(meta[chapter]?.changedAt || Date.now());
-      const remoteTime = row ? Date.parse(row.updated_at) : 0;
+      if (remote._reset && !remote._resetAt && row) remote._resetAt = row.updated_at;
+      const resetAt = Math.max(Date.parse(local._resetAt || '') || 0, Date.parse(remote._resetAt || '') || 0);
+      if (row) addRecordVersions(chapter, remote, null, resetAt ? 0 : Date.parse(row.updated_at) || 0);
+      const localFallback = resetAt
+        ? 0
+        : Number(meta[chapter]?.changedAt || Date.now());
+      addRecordVersions(chapter, local, null, localFallback);
 
-      if (remote._reset && !reset && changedAt <= remoteTime) {
-        const cleared = chapters[chapter].empty();
-        writeLocal(chapter, cleared);
-        setStatus('Tiến độ đã được làm lại trên thiết bị khác và đã cập nhật tại đây.');
-        return;
+      const data = mergeData(chapter, local, remote);
+      if (reset) {
+        data._reset = true;
+        data._resetAt = local._resetAt || new Date().toISOString();
       }
-
-      const data = reset
-        ? hasProgress(chapter, local) ? local : { ...chapters[chapter].empty(), _reset: true }
-        : mergeData(chapter, local, remote);
       await putChapterRow(chapter, data);
       if (reset) {
         pendingResets.delete(chapter);
@@ -332,17 +457,35 @@
       setStatus('Đã lưu tiến độ lên tài khoản.');
     } catch (error) {
       setStatus(`Không lưu được lên đám mây: ${error.message}`, true);
+    } finally {
+      syncing = false;
     }
   }
 
-  function queueUpload(chapter, raw) {
+  function queueUpload(chapter, raw, reset = false) {
     const previous = parseData(chapter, localSnapshots[chapter]);
     const current = parseData(chapter, raw);
-    if (!hasProgress(chapter, current) && hasProgress(chapter, previous)) {
+    const clearedProgress = !hasProgress(chapter, current) && hasProgress(chapter, previous);
+    if (reset || clearedProgress) {
       pendingResets.add(chapter);
+      current._reset = true;
+      current._resetAt = reset
+        ? new Date().toISOString()
+        : current._resetAt || new Date().toISOString();
       savePendingResets();
+    } else if (previous._resetAt && !current._resetAt) {
+      current._resetAt = previous._resetAt;
+      current._reset = true;
     }
-    localSnapshots[chapter] = raw;
+    const resetAt = Date.parse(current._resetAt || '') || 0;
+    addRecordVersions(chapter, current, previous, Math.max(Date.now(), resetAt + 1));
+    const versionedRaw = JSON.stringify(current);
+    try {
+      localStorage.setItem(chapters[chapter].key, versionedRaw);
+    } catch (error) {
+      setStatus(`Không lưu được phiên bản tiến độ trên thiết bị: ${error.message}`, true);
+    }
+    localSnapshots[chapter] = versionedRaw;
     if (uploadTimers[chapter]) clearTimeout(uploadTimers[chapter]);
     uploadTimers[chapter] = setTimeout(async () => {
       delete uploadTimers[chapter];
@@ -353,7 +496,10 @@
       }
       meta[chapter] = { ...(meta[chapter] || {}), changedAt: Date.now() };
       saveMeta();
-      await uploadChapter(chapter, raw, reset);
+      const task = () => uploadChapter(chapter, versionedRaw, reset);
+      uploadChains[chapter] = (uploadChains[chapter] || Promise.resolve())
+        .then(task)
+        .catch(error => setStatus(`Không lưu được lên đám mây: ${error.message}`, true));
     }, 350);
   }
 
@@ -468,6 +614,9 @@
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && user) reconcile();
+  });
+  window.addEventListener('online', () => {
+    if (user) reconcile();
   });
   window.setInterval(() => {
     if (user && !document.hidden) reconcile();
